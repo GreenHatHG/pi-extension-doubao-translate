@@ -28,6 +28,10 @@ import { dirname } from "node:path";
 import * as http from "node:http";
 
 const MIN_LENGTH = 12;
+// The AI channel translates prose far better than the machine channel, but
+// it slows down near 9000 chars: keep every request body under this cap and
+// split larger batches into two requests.
+const AI_CHANNEL_MAX_CHARS = 9000;
 const BACKFILL_LIMIT = 20;
 const STATE_FILE = `${process.env.HOME ?? ""}/.pi/agent/cache/doubao-translate-state.json`;
 const DOUBAO_PORT = 8765;
@@ -100,7 +104,9 @@ let lastFailReason: string | null = null;
 
 function translateProse(prose: string): Promise<TranslateResult> {
 	return new Promise((resolve) => {
-		const body = JSON.stringify({ text: prose, to: "zh" });
+		// AI channel only (quality on prose beats the machine channel; doubao_hook
+		// routes on the `service` field). translateText keeps bodies under the cap.
+		const body = JSON.stringify({ text: prose, to: "zh", service: "1" });
 		let settled = false;
 		const done = (r: TranslateResult) => {
 			if (!settled) {
@@ -109,7 +115,9 @@ function translateProse(prose: string): Promise<TranslateResult> {
 				resolve(r);
 			}
 		};
-		const timer = setTimeout(() => done({ text: null, reason: "timeout after 120s" }), 120_000);
+		// AI channel latency grows with body size (~205s recorded near the 9000-
+		// char cap); the server waits 300s, so the client must not give up first.
+		const timer = setTimeout(() => done({ text: null, reason: "timeout after 300s" }), 300_000);
 		const candidates = findTunnelSockets();
 
 		const request = (opts: http.RequestOptions, socketIdx: number) => {
@@ -414,9 +422,11 @@ export default function (pi: ExtensionAPI) {
 		};
 	})();
 
-	// Markers like 【1】 survive Chinese translation, so we join all prose chunks
-	// into ONE request and split the reply back on them. One reply = 1 request.
-	const MARKER_RE = /【(\d+)】/g;
+	// We join all prose chunks into ONE request with 【n】 markers and split the
+	// reply back on them. Doubao normalizes the fullwidth 【n】 to ASCII [n] (and
+	// sometimes 〔n〕), so the splitter accepts every bracket style it emits —
+	// matching only 【n】 finds zero markers and reports a bogus "unknown" failure.
+	const MARKER_RE = /[【〔\[](\d+)[】〕\]]/g;
 
 	// One entry sent to doubao. Table cells carry row/col so the reply can be
 	// stitched back into the original table instead of replacing it wholesale.
@@ -453,31 +463,39 @@ export default function (pi: ExtensionAPI) {
 		return out;
 	}
 
-	// One request for the whole reply: numbered prose chunks in, split back out.
-	// force (manual /translate): send every non-empty part — no length/CJK
-	// gate, and an identical-output result is still shown, not dropped.
-	async function translateText(text: string, force = false): Promise<string | null> {
-		const { parts, blocks, tables } = splitCode(text);
-		const units: Unit[] = [];
-		parts.forEach((p, i) => {
-			const core = p.trim();
-			if (core.length === 0) return;
-			if (tables[i]) {
-				p.split("\n").forEach((line, row) => {
-					if (row === 1 || line.trim() === "") return; // alignment row
-					splitTableRow(line).cells.forEach((cell, col) => {
-						if (!cell) return;
-						if (!force && (mostlyCJK(cell) || !/[A-Za-z]/.test(cell))) return;
-						units.push({ partIdx: i, text: cell, row, col });
-					});
-				});
-				return;
+	// Split units into batches so each request body stays under the AI
+	// channel's slowdown cap. Returns null when a single unit is itself over
+	// the cap — no safe split exists for that case.
+	function chunkUnits(units: Unit[]): Unit[][] | null {
+		const { body } = buildRequest(units);
+		if (!body || body.length < AI_CHANNEL_MAX_CHARS) return [units];
+		const batches: Unit[][] = [];
+		let cur: Unit[] = [];
+		let curLen = 0;
+		for (const u of units) {
+			const unitLen = u.text.length + 8; // marker + join padding, close enough
+			if (cur.length > 0 && curLen + unitLen > AI_CHANNEL_MAX_CHARS) {
+				batches.push(cur);
+				cur = [];
+				curLen = 0;
 			}
-			if (force || (core.length >= MIN_LENGTH && !mostlyCJK(core))) {
-				units.push({ partIdx: i, text: parts[i] });
-			}
-		});
-		if (units.length === 0) return null;
+			cur.push(u);
+			curLen += unitLen;
+		}
+		batches.push(cur);
+		for (const b of batches) {
+			const bBody = buildRequest(b).body;
+			if (!bBody || bBody.length >= AI_CHANNEL_MAX_CHARS) return null;
+		}
+		return batches;
+	}
+
+	// One request for one unit batch: numbered chunks in, split back out, map
+	// slots back to parts/cells. Dropped markers are retried. Returns null when
+	// doubao fails (translateProse already set the reason) or markers are lost.
+	async function translateBatch(
+		units: Unit[],
+	): Promise<{ byPart: Map<number, string>; cellTrans: Map<number, Map<string, string>> } | null> {
 		const { body, count } = buildRequest(units);
 		if (!body) return null;
 		const reply = (await semaphore(() => translateProse(body))).text;
@@ -525,6 +543,55 @@ export default function (pi: ExtensionAPI) {
 				if (m.row !== undefined && m.col !== undefined) putCell(m.partIdx, m.row, m.col, t);
 				else byPart.set(m.partIdx, t);
 			});
+		}
+		return { byPart, cellTrans };
+	}
+
+	// One request per batch for the whole reply: numbered prose chunks in,
+	// split back out. Over the AI channel cap the units are split into two
+	// requests. force (manual /translate): send every non-empty part — no
+	// length/CJK gate, and an identical-output result is still shown, not dropped.
+	async function translateText(text: string, force = false): Promise<string | null> {
+		const { parts, blocks, tables } = splitCode(text);
+		const units: Unit[] = [];
+		parts.forEach((p, i) => {
+			const core = p.trim();
+			if (core.length === 0) return;
+			if (tables[i]) {
+				p.split("\n").forEach((line, row) => {
+					if (row === 1 || line.trim() === "") return; // alignment row
+					splitTableRow(line).cells.forEach((cell, col) => {
+						if (!cell) return;
+						if (!force && (mostlyCJK(cell) || !/[A-Za-z]/.test(cell))) return;
+						units.push({ partIdx: i, text: cell, row, col });
+					});
+				});
+				return;
+			}
+			if (force || (core.length >= MIN_LENGTH && !mostlyCJK(core))) {
+				units.push({ partIdx: i, text: parts[i] });
+			}
+		});
+		if (units.length === 0) return null;
+		const batches = chunkUnits(units);
+		if (!batches) {
+			lastFailReason = `oversized segment > ${AI_CHANNEL_MAX_CHARS} chars (cannot split)`;
+			return null;
+		}
+		const results = await Promise.all(batches.map((b) => translateBatch(b)));
+		const ok = results.filter((r): r is NonNullable<typeof r> => r !== null);
+		if (ok.length !== results.length) return null;
+		const byPart = new Map<number, string>();
+		const cellTrans = new Map<number, Map<string, string>>();
+		for (const r of ok) {
+			for (const [k, v] of r.byPart) byPart.set(k, v);
+			// One table's cells can span several batches: merge the per-batch
+			// row:col maps instead of replacing, or earlier batches' cells are lost.
+			for (const [k, v] of r.cellTrans) {
+				const m = cellTrans.get(k) ?? new Map<string, string>();
+				for (const [rc, t] of v) m.set(rc, t);
+				cellTrans.set(k, m);
+			}
 		}
 		for (const [partIdx, cells] of cellTrans) {
 			byPart.set(partIdx, rebuildTable(parts[partIdx], cells));

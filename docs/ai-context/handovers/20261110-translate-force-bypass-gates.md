@@ -40,4 +40,5 @@ Manual `/translate` refused to run when the latest reply was short, already Chin
 ## 4. Hard Constraints for Future AI
 - NEVER gate the manual `/translate` path with `MIN_LENGTH`, `mostlyCJK`, or dedupe — it must always send.
 - ALWAYS keep the auto path gated (those gates exist to protect the doubao quota).
+- ALWAYS keep the 9000-char body guard OUT of the gate family — force mode does not bypass it: over-cap bodies still split into two requests, and an oversized single unit still fails. The guard lives in `translateText` (`chunkUnits`), not in `requestTranslate`.
 - ALWAYS show a footer status (`ctx.ui.setStatus` with `STATUS_KEY`) when the auto path silently drops a reply — silence reads as a bug to the user.
