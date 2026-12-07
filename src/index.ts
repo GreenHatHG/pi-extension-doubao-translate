@@ -463,17 +463,20 @@ export default function (pi: ExtensionAPI) {
 		return out;
 	}
 
-	// Split units into batches so each request body stays under the AI
-	// channel's slowdown cap. Returns null when a single unit is itself over
-	// the cap — no safe split exists for that case.
+	// Split units into batches so every request body stays under the AI
+	// channel's slowdown cap (doubao summarizes instead of translating past
+	// it). Greedy in-order packing: units keep reply order so each batch's
+	// marker numbering follows the text flow. Marker + separator overhead is
+	// folded into the per-unit count (~8 chars) for slack. The cap is
+	// measured on the FINAL request body (post marker assembly), not on the
+	// per-unit estimate. A single unit over the cap has no safe split — never
+	// split mid-sentence (a cut sentence translates badly); fail with a notice.
 	function chunkUnits(units: Unit[]): Unit[][] | null {
-		const { body } = buildRequest(units);
-		if (!body || body.length < AI_CHANNEL_MAX_CHARS) return [units];
 		const batches: Unit[][] = [];
 		let cur: Unit[] = [];
 		let curLen = 0;
 		for (const u of units) {
-			const unitLen = u.text.length + 8; // marker + join padding, close enough
+			const unitLen = u.text.length + 8;
 			if (cur.length > 0 && curLen + unitLen > AI_CHANNEL_MAX_CHARS) {
 				batches.push(cur);
 				cur = [];
@@ -482,7 +485,7 @@ export default function (pi: ExtensionAPI) {
 			cur.push(u);
 			curLen += unitLen;
 		}
-		batches.push(cur);
+		if (cur.length > 0) batches.push(cur);
 		for (const b of batches) {
 			const bBody = buildRequest(b).body;
 			if (!bBody || bBody.length >= AI_CHANNEL_MAX_CHARS) return null;
@@ -490,24 +493,65 @@ export default function (pi: ExtensionAPI) {
 		return batches;
 	}
 
-	// One request for one unit batch: numbered chunks in, split back out, map
-	// slots back to parts/cells. Dropped markers are retried. Returns null when
-	// doubao fails (translateProse already set the reason) or markers are lost.
-	async function translateBatch(
-		units: Unit[],
-	): Promise<{ byPart: Map<number, string>; cellTrans: Map<number, Map<string, string>> } | null> {
-		const { body, count } = buildRequest(units);
-		if (!body) return null;
-		const reply = (await semaphore(() => translateProse(body))).text;
-		if (!reply) return null;
-		let translated: string[];
-		if (count === 1) {
-			translated = [reply];
-		} else {
-			const segs = splitTranslation(reply, count);
-			if (!segs) return null; // markers lost entirely: show original, no retry
-			translated = segs;
+	// One request per batch, batches serial: any failure aborts the rest (the
+	// health-poll retry path handles recovery; don't burn quota on lost cause).
+	// Returns one slot per unit — notice string for dropped markers, undefined
+	// for a skipped slot — or null on failure (oversized segment included).
+	async function translateBatches(units: Unit[]): Promise<Array<string | undefined> | null> {
+		const batches = chunkUnits(units);
+		if (!batches) {
+			lastFailReason = `oversized segment > ${AI_CHANNEL_MAX_CHARS} chars (cannot split)`;
+			return null;
 		}
+		const out: Array<string | undefined> = new Array(units.length);
+		let offset = 0;
+		for (const batch of batches) {
+			const { body, count } = buildRequest(batch);
+			if (!body) {
+				offset += batch.length;
+				continue;
+			}
+			const reply = (await semaphore(() => translateProse(body))).text;
+			if (!reply) return null;
+			if (count === 1) {
+				out[offset] = reply;
+			} else {
+				const segs = splitTranslation(reply, count);
+				if (!segs) return null; // markers lost entirely: show original, no retry
+				segs.forEach((s, i) => (out[offset + i] = s));
+			}
+			offset += batch.length;
+		}
+		return out;
+	}
+
+	// Pack units under the AI channel cap, one request per batch.
+	// force (manual /translate): send every non-empty part — no length/CJK
+	// gate, and an identical-output result is still shown, not dropped.
+	async function translateText(text: string, force = false): Promise<string | null> {
+		const { parts, blocks, tables } = splitCode(text);
+		const units: Unit[] = [];
+		parts.forEach((p, i) => {
+			const core = p.trim();
+			if (core.length === 0) return;
+			if (tables[i]) {
+				p.split("\n").forEach((line, row) => {
+					if (row === 1 || line.trim() === "") return; // alignment row
+					splitTableRow(line).cells.forEach((cell, col) => {
+						if (!cell) return;
+						if (!force && (mostlyCJK(cell) || !/[A-Za-z]/.test(cell))) return;
+						units.push({ partIdx: i, text: cell, row, col });
+					});
+				});
+				return;
+			}
+			if (force || (core.length >= MIN_LENGTH && !mostlyCJK(core))) {
+				units.push({ partIdx: i, text: parts[i] });
+			}
+		});
+		if (units.length === 0) return null;
+		const translated = await translateBatches(units);
+		if (!translated) return null;
 		// Map marker slots back onto parts; table cells land in their own map
 		// so the table can be rebuilt with the original shape. Dropped
 		// segments get retried.
@@ -543,55 +587,6 @@ export default function (pi: ExtensionAPI) {
 				if (m.row !== undefined && m.col !== undefined) putCell(m.partIdx, m.row, m.col, t);
 				else byPart.set(m.partIdx, t);
 			});
-		}
-		return { byPart, cellTrans };
-	}
-
-	// One request per batch for the whole reply: numbered prose chunks in,
-	// split back out. Over the AI channel cap the units are split into two
-	// requests. force (manual /translate): send every non-empty part — no
-	// length/CJK gate, and an identical-output result is still shown, not dropped.
-	async function translateText(text: string, force = false): Promise<string | null> {
-		const { parts, blocks, tables } = splitCode(text);
-		const units: Unit[] = [];
-		parts.forEach((p, i) => {
-			const core = p.trim();
-			if (core.length === 0) return;
-			if (tables[i]) {
-				p.split("\n").forEach((line, row) => {
-					if (row === 1 || line.trim() === "") return; // alignment row
-					splitTableRow(line).cells.forEach((cell, col) => {
-						if (!cell) return;
-						if (!force && (mostlyCJK(cell) || !/[A-Za-z]/.test(cell))) return;
-						units.push({ partIdx: i, text: cell, row, col });
-					});
-				});
-				return;
-			}
-			if (force || (core.length >= MIN_LENGTH && !mostlyCJK(core))) {
-				units.push({ partIdx: i, text: parts[i] });
-			}
-		});
-		if (units.length === 0) return null;
-		const batches = chunkUnits(units);
-		if (!batches) {
-			lastFailReason = `oversized segment > ${AI_CHANNEL_MAX_CHARS} chars (cannot split)`;
-			return null;
-		}
-		const results = await Promise.all(batches.map((b) => translateBatch(b)));
-		const ok = results.filter((r): r is NonNullable<typeof r> => r !== null);
-		if (ok.length !== results.length) return null;
-		const byPart = new Map<number, string>();
-		const cellTrans = new Map<number, Map<string, string>>();
-		for (const r of ok) {
-			for (const [k, v] of r.byPart) byPart.set(k, v);
-			// One table's cells can span several batches: merge the per-batch
-			// row:col maps instead of replacing, or earlier batches' cells are lost.
-			for (const [k, v] of r.cellTrans) {
-				const m = cellTrans.get(k) ?? new Map<string, string>();
-				for (const [rc, t] of v) m.set(rc, t);
-				cellTrans.set(k, m);
-			}
 		}
 		for (const [partIdx, cells] of cellTrans) {
 			byPart.set(partIdx, rebuildTable(parts[partIdx], cells));
