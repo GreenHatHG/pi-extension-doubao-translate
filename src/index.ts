@@ -756,11 +756,15 @@ export default function (pi: ExtensionAPI) {
 	const CONTROL_PLANE_TOOLS = new Set(["watchdog_decide"]);
 
 	// Last text block of an assistant message = the final prose reply.
-	function lastTextOf(message: {
-		content?: Array<{ type: string; text?: string; name?: string }>;
-	}): string | undefined {
+	// allowToolCalls: manual /translate must reach text on tool-call messages
+	// too — the jumped-to point after /tree usually ends with a toolCall,
+	// and its last text block is still the reply shown on screen.
+	function lastTextOf(
+		message: { content?: Array<{ type: string; text?: string; name?: string }> },
+		allowToolCalls = false,
+	): string | undefined {
 		if (!Array.isArray(message.content)) return undefined;
-		if (message.content.some((c) => c.type === "toolCall" && !CONTROL_PLANE_TOOLS.has(c.name ?? ""))) {
+		if (!allowToolCalls && message.content.some((c) => c.type === "toolCall" && !CONTROL_PLANE_TOOLS.has(c.name ?? ""))) {
 			return undefined;
 		}
 		for (let i = message.content.length - 1; i >= 0; i--) {
@@ -786,7 +790,9 @@ export default function (pi: ExtensionAPI) {
 			// Backfill: translate recent assistant texts that have no translation yet.
 			if (showZh) {
 				try {
-					const entries = ctx.sessionManager.getEntries();
+					// Visible path only: after /tree, abandoned-branch messages still sit
+					// at the file tail and would win a getEntries() scan.
+					const entries = ctx.sessionManager.buildContextEntries();
 					const texts: string[] = [];
 					for (const e of entries) {
 						const msg = (e as { message?: { role?: string; content?: Array<{ type: string; text?: string }> } }).message;
@@ -809,11 +815,14 @@ export default function (pi: ExtensionAPI) {
 		handler: async (_args, ctx) => {
 			let latest: string | undefined;
 			try {
-				const entries = ctx.sessionManager.getEntries();
+				// Visible path, not the whole file: after /tree the abandoned branch's
+				// messages still sit at the file tail and would win a getEntries() scan.
+				const entries = ctx.sessionManager.buildContextEntries();
 				for (let i = entries.length - 1; i >= 0; i--) {
 					const msg = (entries[i] as { message?: { role?: string; content?: Array<{ type: string; text?: string }> } }).message;
 					if (msg?.role !== "assistant") continue;
-					const t = lastTextOf(msg);
+					// Manual trigger: translate what's on screen, tool calls or not.
+					const t = lastTextOf(msg, true);
 					if (t) {
 						latest = t;
 						break;
