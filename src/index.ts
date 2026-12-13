@@ -856,17 +856,18 @@ export default function (pi: ExtensionAPI) {
 		const f = first.match(listMarker);
 		if (!f) return block;
 		// Only the last block matters: earlier ones are closed by a blank line.
+		const indent = f[1].length;
 		let p: RegExpMatchArray | null = null;
 		for (const line of tail.split("\n")) {
 			const hit = line.match(listMarker);
-			if (hit) p = hit;
+			// A trailing nested bullet must not hide its parent ordered list.
+			if (hit && hit[1].length === indent) p = hit;
 		}
 		if (!p) return block;
 		const ordered = f[3] !== undefined;
 		const fCh = f[3] ?? f[4];
 		if (ordered !== (p[3] !== undefined) || fCh !== (p[3] ?? p[4])) return block;
 		const next = ordered ? (fCh === "." ? ")" : ".") : fCh === "-" ? "*" : "-";
-		const indent = f[1].length;
 		return block
 			.split("\n")
 			.map((line) => {
