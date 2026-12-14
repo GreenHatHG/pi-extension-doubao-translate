@@ -304,6 +304,16 @@ export default function (pi: ExtensionAPI) {
 		return out;
 	}
 
+	// A prose slice sits between two code fences (or at a text edge). Its leading
+	// and trailing whitespace belongs to the fence layout, not to the prose: keep
+	// it out of the chunks so reassemble can put the block back on its own line.
+	function sliceEdges(prose: string): { lead: string; core: string; trail: string } {
+		if (prose.trim() === "") return { lead: prose, core: "", trail: "" };
+		const lead = /^\s*/.exec(prose)![0];
+		const trail = /\s*$/.exec(prose)![0];
+		return { lead, core: prose.slice(lead.length, prose.length - trail.length), trail };
+	}
+
 	function splitCode(text: string): { parts: string[]; blocks: string[]; tables: boolean[] } {
 		const rawParts: string[] = [];
 		const blocks: string[] = [];
@@ -319,7 +329,7 @@ export default function (pi: ExtensionAPI) {
 		const parts: string[] = [];
 		const tables: boolean[] = [];
 		for (const raw of rawParts) {
-			for (const c of splitProseChunks(raw)) {
+			for (const c of splitProseChunks(sliceEdges(raw).core)) {
 				parts.push(c.text);
 				tables.push(c.table);
 			}
@@ -363,13 +373,16 @@ export default function (pi: ExtensionAPI) {
 		let last = 0;
 		let m: RegExpExecArray | null;
 		const emitProse = (prose: string) => {
-			const chunks = splitProseChunks(prose);
+			const { lead, core, trail } = sliceEdges(prose);
+			const chunks = splitProseChunks(core);
 			const paras: ProseChunk[][] = [];
 			for (const c of chunks) (paras[c.para] ??= []).push(c);
+			let body = "";
+			let transAtEnd = false;
 			paras.forEach((group) => {
 				let trans = "";
 				for (const c of group) {
-					out += c.gap + c.text;
+					body += c.gap + c.text;
 					const t = byPart.get(partIdx++);
 					// A translated table must stay raw markdown; a » prefix on every
 					// row would stop the TUI from parsing it as a table.
@@ -377,11 +390,17 @@ export default function (pi: ExtensionAPI) {
 					// block start cannot swallow the » lines as extra rows.
 					if (t) {
 						const block = c.table ? t : quotePrefix(t);
-						trans += `${trans ? "\n\n" : ""}${keepListsApart(block, trans || out)}`;
+						trans += `${trans ? "\n\n" : ""}${keepListsApart(block, trans || out + body)}`;
 					}
 				}
-				if (trans) out += `\n\n${trans}`;
+				if (trans) {
+					body += `\n\n${trans}`;
+					transAtEnd = true;
+				} else transAtEnd = false;
 			});
+			// A fence only parses at line start: restore the original blank line when
+			// a translation now sits between the prose and the block that follows it.
+			out += lead + body + (transAtEnd && trail === "\n" ? "\n\n" : trail);
 		};
 		while ((m = re.exec(text)) !== null) {
 			if (m.index > last) emitProse(text.slice(last, m.index));
